@@ -1,0 +1,1660 @@
+record Move(from, dst, promo, flags)
+record Position(board, side, castling, ep, halfmove, fullmove, wk, bk)
+record TTEntry(h1, h2, depth, score, flag, best)
+
+global EMPTY
+global WP, WN, WB, WR, WQ, WK
+global BP, BN, BB, BR, BQ, BK
+
+global FLAG_CAPTURE, FLAG_EP, FLAG_CASTLE, FLAG_PROMO
+
+global INF, MATE_SCORE
+global KNIGHT_OFFSETS, BISHOP_OFFSETS, ROOK_OFFSETS, KING_OFFSETS
+global FILES, RANKS
+global START_FEN
+global TT_EXACT, TT_LOWER, TT_UPPER
+
+global g_pos, g_search_depth, g_skill
+global g_nodes, g_abort_search, g_start_ms, g_time_limit_ms
+global g_root_depth, g_root_best
+global g_skip_bestmove
+global g_tt, g_tt_size, g_tt_hits, g_tt_stores
+global g_killer1, g_killer2, g_history
+
+procedure main()
+  init_constants()
+  g_pos := start_position()
+  uci_loop()
+end
+
+procedure init_constants()
+  EMPTY := 0
+
+  WP := 1
+  WN := 2
+  WB := 3
+  WR := 4
+  WQ := 5
+  WK := 6
+
+  BP := -1
+  BN := -2
+  BB := -3
+  BR := -4
+  BQ := -5
+  BK := -6
+
+  FLAG_CAPTURE := 1
+  FLAG_EP := 2
+  FLAG_CASTLE := 4
+  FLAG_PROMO := 8
+
+  INF := 1000000
+  MATE_SCORE := 30000
+  TT_EXACT := 0
+  TT_LOWER := 1
+  TT_UPPER := 2
+
+  KNIGHT_OFFSETS := [33, 31, 18, 14, -33, -31, -18, -14]
+  BISHOP_OFFSETS := [15, 17, -15, -17]
+  ROOK_OFFSETS := [16, -16, 1, -1]
+  KING_OFFSETS := [16, -16, 1, -1, 15, 17, -15, -17]
+
+  FILES := "abcdefgh"
+  RANKS := "12345678"
+  START_FEN := "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+  g_search_depth := 4
+  g_skill := 8
+  g_nodes := 0
+  g_abort_search := 0
+  g_start_ms := 0
+  g_time_limit_ms := 0
+  g_root_depth := 0
+  g_root_best := &null
+  g_skip_bestmove := 0
+  g_tt_size := 65521
+  g_tt := list(g_tt_size, &null)
+  g_tt_hits := 0
+  g_tt_stores := 0
+  g_killer1 := list(128, "")
+  g_killer2 := list(128, "")
+  g_history := list(16384, 0)
+end
+
+procedure uci_loop()
+  local line
+
+  while line := read() do {
+    if *line = 0 then next
+    handle_command(line)
+  }
+end
+
+procedure handle_command(line)
+  local best
+
+  if line == "uci" then {
+    write("id name IconKnight")
+    write("id author Codex")
+    write("option name Depth type spin default 4 min 1 max 9")
+    write("option name SkillLevel type spin default 8 min 1 max 20")
+    write("option name ClearHash type button")
+    write("uciok")
+    return
+  }
+
+  if line == "isready" then {
+    write("readyok")
+    return
+  }
+
+  if line == "ucinewgame" then {
+    g_pos := start_position()
+    clear_hash()
+    clear_ordering_tables()
+    return
+  }
+
+  if starts_with(line, "setoption") = 1 then {
+    apply_setoption(line)
+    return
+  }
+
+  if starts_with(line, "position") = 1 then {
+    apply_position_command(line)
+    return
+  }
+
+  if starts_with(line, "perft") = 1 then {
+    handle_perft_command(line)
+    return
+  }
+
+  if starts_with(line, "go") = 1 then {
+    g_skip_bestmove := 0
+    best := handle_go_command(line)
+    if g_skip_bestmove = 1 then return
+
+    if /best then {
+      write("bestmove 0000")
+    } else {
+      write("bestmove ", move_to_uci(best))
+    }
+    return
+  }
+
+  if line == "stop" then {
+    g_abort_search := 1
+    return
+  }
+
+  if line == "quit" then exit()
+end
+
+procedure handle_perft_command(line)
+  local words, depth
+
+  words := split_words(line)
+  depth := 1
+
+  if *words >= 2 then depth := safe_int(words[2], 1)
+  depth := clamp(depth, 0, 8)
+
+  run_perft(g_pos, depth, 1)
+end
+
+procedure apply_setoption(line)
+  local words, i, name, value, prev
+
+  words := split_words(line)
+  name := ""
+  value := &null
+
+  every i := 1 to *words do {
+    if words[i] == "name" then {
+      if i < *words then {
+        name := words[i + 1]
+        if i + 1 < *words & words[i + 2] ~== "value" then {
+          name ||:= words[i + 2]
+        }
+      }
+    }
+    if words[i] == "value" then {
+      if i < *words then value := safe_int(words[i + 1], 0)
+    }
+  }
+
+  if name == "Depth" then {
+    if /value then return
+    g_search_depth := clamp(value, 1, 9)
+    return
+  }
+
+  if name == "SkillLevel" then {
+    if /value then return
+    prev := g_skill
+    g_skill := clamp(value, 1, 20)
+    if g_skill ~= prev then g_search_depth := clamp(2 + (g_skill / 4), 1, 9)
+    return
+  }
+
+  if name == "ClearHash" then {
+    clear_hash()
+    return
+  }
+end
+
+procedure apply_position_command(line)
+  local words, i, fen, mv, next_pos
+
+  words := split_words(line)
+  if *words < 2 then return
+
+  i := 3
+  if words[2] == "startpos" then {
+    g_pos := start_position()
+    i := 3
+  } else if words[2] == "fen" then {
+    if *words < 8 then return
+    fen := words[3] || " " || words[4] || " " || words[5] || " " || words[6] || " " || words[7] || " " || words[8]
+    g_pos := position_from_fen(fen)
+    i := 9
+  } else {
+    return
+  }
+
+  if i > *words then return
+  if words[i] ~== "moves" then return
+
+  i +:= 1
+  while i <= *words do {
+    mv := find_move_by_uci(g_pos, words[i])
+    if \mv then {
+      next_pos := apply_move(g_pos, mv)
+      if \next_pos then g_pos := next_pos
+    }
+    i +:= 1
+  }
+end
+
+procedure handle_go_command(line)
+  local words, i, depth, budget_ms, best, perft_depth
+
+  words := split_words(line)
+  depth := g_search_depth
+  perft_depth := -1
+
+  i := 2
+  while i <= *words do {
+    if words[i] == "depth" then {
+      if i < *words then {
+        depth := clamp(safe_int(words[i + 1], depth), 1, 9)
+      }
+      i +:= 1
+    } else if words[i] == "perft" then {
+      if i < *words then {
+        perft_depth := clamp(safe_int(words[i + 1], 1), 0, 8)
+      } else {
+        perft_depth := 1
+      }
+      i +:= 1
+    }
+    i +:= 1
+  }
+
+  if perft_depth >= 0 then {
+    run_perft(g_pos, perft_depth, 1)
+    g_skip_bestmove := 1
+    return &null
+  }
+
+  budget_ms := compute_time_limit_ms(words, g_pos.side)
+  best := search_best_move(g_pos, depth, budget_ms)
+  return best
+end
+
+procedure compute_time_limit_ms(words, side)
+  local i
+  local movetime, wtime, btime, winc, binc, movestogo
+  local remain, inc, budget, moves_left, max_budget
+
+  movetime := 0
+  wtime := 0
+  btime := 0
+  winc := 0
+  binc := 0
+  movestogo := 30
+
+  i := 2
+  while i <= *words do {
+    if words[i] == "movetime" then {
+      if i < *words then movetime := safe_int(words[i + 1], 0)
+      i +:= 1
+    } else if words[i] == "wtime" then {
+      if i < *words then wtime := safe_int(words[i + 1], 0)
+      i +:= 1
+    } else if words[i] == "btime" then {
+      if i < *words then btime := safe_int(words[i + 1], 0)
+      i +:= 1
+    } else if words[i] == "winc" then {
+      if i < *words then winc := safe_int(words[i + 1], 0)
+      i +:= 1
+    } else if words[i] == "binc" then {
+      if i < *words then binc := safe_int(words[i + 1], 0)
+      i +:= 1
+    } else if words[i] == "movestogo" then {
+      if i < *words then movestogo := safe_int(words[i + 1], 30)
+      i +:= 1
+    }
+    i +:= 1
+  }
+
+  if movetime > 0 then return movetime
+
+  if side = 1 then {
+    remain := wtime
+    inc := winc
+  } else {
+    remain := btime
+    inc := binc
+  }
+
+  if remain <= 0 then return 0
+  if movestogo <= 0 then movestogo := 30
+
+  moves_left := movestogo
+  if moves_left < 12 then moves_left := 12
+  if remain < 4000 then moves_left := 14
+  if remain < 1200 then moves_left := 18
+  if remain < 400 then moves_left := 24
+
+  budget := (remain / moves_left) + (inc * 3 / 4)
+  if budget < 5 then budget := 5
+
+  max_budget := remain / 3
+  if remain < 400 then max_budget := remain / 4
+  if max_budget < 5 then max_budget := 5
+
+  if budget > max_budget then budget := max_budget
+  if budget > remain - 5 then budget := remain - 5
+  if budget < 5 then budget := 5
+
+  return budget
+end
+
+procedure search_best_move(pos, max_depth, time_limit_ms)
+  local fallback, d, score
+
+  g_nodes := 0
+  g_abort_search := 0
+  g_start_ms := &time
+  g_time_limit_ms := time_limit_ms
+  g_tt_hits := 0
+  g_tt_stores := 0
+
+  decay_history()
+
+  fallback := first_legal_move(pos)
+  if /fallback then return &null
+
+  g_root_best := fallback
+
+  every d := 1 to max_depth do {
+    g_root_depth := d
+    score := alpha_beta(pos, d, -INF, INF, 0)
+
+    if g_abort_search = 1 then break
+
+    write(
+      "info depth ",
+      d,
+      " score cp ",
+      score,
+      " nodes ",
+      g_nodes,
+      " time ",
+      elapsed_ms(),
+      " tthits ",
+      g_tt_hits
+    )
+  }
+
+  return g_root_best
+end
+
+procedure alpha_beta(pos, depth, alpha, beta, ply)
+  local moves, legal_count, m, child, score, best
+  local best_move, first, alpha0
+  local h, h1, h2, entry, tt_move, flag, use_tt
+  local incheck
+
+  g_nodes +:= 1
+  if out_of_time() = 1 then {
+    g_abort_search := 1
+    return evaluate(pos)
+  }
+
+  if ply >= 96 then return evaluate(pos)
+
+  incheck := in_check(pos, pos.side)
+  if incheck = 1 then depth +:= 1
+
+  if depth <= 0 then return quiescence(pos, alpha, beta, ply)
+
+  if depth >= 3 then {
+    use_tt := 1
+  } else {
+    use_tt := 0
+  }
+  h1 := 0
+  h2 := 0
+  entry := &null
+  tt_move := &null
+  if use_tt = 1 then {
+    h := hash_position(pos)
+    h1 := h[1]
+    h2 := h[2]
+    entry := tt_lookup(h1, h2)
+    if \entry then tt_move := entry.best
+
+    if \entry & entry.depth >= depth then {
+      if entry.flag = TT_EXACT then return entry.score
+      if entry.flag = TT_LOWER & entry.score >= beta then return entry.score
+      if entry.flag = TT_UPPER & entry.score <= alpha then return entry.score
+    }
+  }
+
+  moves := generate_pseudo_moves(pos, 0)
+  order_moves(pos, moves, ply, tt_move)
+
+  legal_count := 0
+  best := -INF
+  best_move := &null
+  first := 1
+  alpha0 := alpha
+
+  every m := !moves do {
+    child := apply_move(pos, m)
+    if /child then next
+
+    legal_count +:= 1
+    if first = 1 then {
+      score := -alpha_beta(child, depth - 1, -beta, -alpha, ply + 1)
+      first := 0
+    } else {
+      score := -alpha_beta(child, depth - 1, -alpha - 1, -alpha, ply + 1)
+      if score > alpha & score < beta then {
+        score := -alpha_beta(child, depth - 1, -beta, -alpha, ply + 1)
+      }
+    }
+
+    if g_abort_search = 1 then return 0
+
+    if score > best then {
+      best := score
+      best_move := m
+      if ply = 0 then g_root_best := m
+    }
+
+    if score > alpha then alpha := score
+    if alpha >= beta then {
+      if iand(m.flags, FLAG_CAPTURE) = 0 then {
+        add_killer(ply, m)
+        add_history(m, depth)
+      }
+      break
+    }
+  }
+
+  if legal_count = 0 then {
+    if in_check(pos, pos.side) = 1 then return -MATE_SCORE + ply
+    return 0
+  }
+
+  if best <= alpha0 then {
+    flag := TT_UPPER
+  } else if best >= beta then {
+    flag := TT_LOWER
+  } else {
+    flag := TT_EXACT
+  }
+
+  if use_tt = 1 then {
+    if \best_move then {
+      tt_store(h1, h2, depth, best, flag, move_to_uci(best_move))
+    } else {
+      tt_store(h1, h2, depth, best, flag, "")
+    }
+  }
+
+  return best
+end
+
+procedure quiescence(pos, alpha, beta, ply)
+  local stand, moves, m, child, score
+
+  g_nodes +:= 1
+  if out_of_time() = 1 then {
+    g_abort_search := 1
+    return evaluate(pos)
+  }
+
+  stand := evaluate(pos)
+  if stand >= beta then return beta
+  if stand > alpha then alpha := stand
+
+  moves := generate_pseudo_moves(pos, 1)
+  order_moves(pos, moves, ply, &null)
+
+  every m := !moves do {
+    child := apply_move(pos, m)
+    if /child then next
+
+    score := -quiescence(child, -beta, -alpha, ply + 1)
+    if g_abort_search = 1 then return 0
+
+    if score >= beta then return beta
+    if score > alpha then alpha := score
+  }
+
+  return alpha
+end
+
+procedure out_of_time()
+  if g_time_limit_ms <= 0 then return 0
+  if elapsed_ms() >= g_time_limit_ms then return 1
+  return 0
+end
+
+procedure elapsed_ms()
+  return &time - g_start_ms
+end
+
+procedure clear_hash()
+  g_tt := list(g_tt_size, &null)
+  g_tt_hits := 0
+  g_tt_stores := 0
+end
+
+procedure clear_ordering_tables()
+  g_killer1 := list(128, "")
+  g_killer2 := list(128, "")
+  g_history := list(16384, 0)
+end
+
+procedure decay_history()
+  local i
+
+  every i := 1 to *g_history do {
+    g_history[i] := (g_history[i] * 3) / 4
+  }
+end
+
+procedure add_killer(ply, m)
+  local idx, u
+
+  idx := ply + 1
+  if idx < 1 then return
+  if idx > *g_killer1 then return
+
+  u := move_to_uci(m)
+  if g_killer1[idx] == u then return
+
+  g_killer2[idx] := g_killer1[idx]
+  g_killer1[idx] := u
+end
+
+procedure add_history(m, depth)
+  local idx, bonus, v
+
+  idx := m.from * 128 + m.dst + 1
+  if idx < 1 then return
+  if idx > *g_history then return
+
+  bonus := depth * depth
+  if bonus < 1 then bonus := 1
+
+  v := g_history[idx] + bonus
+  if v > 200000 then v := 200000
+  g_history[idx] := v
+end
+
+procedure hash_position(pos)
+  local h1, h2, sq, v
+
+  h1 := 146959810
+  h2 := 216613626
+
+  every sq := 0 to 127 do {
+    if is_valid_square(sq) = 0 then next
+    v := pos.board[sq + 1] + 6
+
+    h1 := (h1 * 16777619 + v + sq + 1) % 2147483647
+    h2 := (h2 * 65599 + v * 13 + sq + 7) % 2147483629
+  }
+
+  h1 := (h1 * 131 + pos.side + 2 + pos.castling * 5 + pos.ep + 2) % 2147483647
+  h2 := (h2 * 137 + pos.side + 3 + pos.castling * 7 + pos.ep + 3) % 2147483629
+
+  if h1 < 0 then h1 +:= 2147483647
+  if h2 < 0 then h2 +:= 2147483629
+
+  return [h1, h2]
+end
+
+procedure tt_lookup(h1, h2)
+  local idx, e
+
+  idx := (abs(h1) % g_tt_size) + 1
+  e := g_tt[idx]
+
+  if /e then return &null
+  if e.h1 ~= h1 then return &null
+  if e.h2 ~= h2 then return &null
+
+  g_tt_hits +:= 1
+  return e
+end
+
+procedure tt_store(h1, h2, depth, score, flag, best)
+  local idx, e
+
+  idx := (abs(h1) % g_tt_size) + 1
+  e := g_tt[idx]
+
+  if /e | depth >= e.depth then {
+    g_tt[idx] := TTEntry(h1, h2, depth, score, flag, best)
+    g_tt_stores +:= 1
+  }
+end
+
+procedure run_perft(pos, depth, divide)
+  local start_ms, elapsed, total, nps
+  local moves, m, child, nodes
+
+  depth := clamp(depth, 0, 8)
+  total := 0
+  start_ms := &time
+
+  if divide = 1 then {
+    if depth = 0 then {
+      total := 1
+    } else {
+      moves := generate_pseudo_moves(pos, 0)
+      every m := !moves do {
+        child := apply_move(pos, m)
+        if /child then next
+
+        nodes := perft_nodes(child, depth - 1)
+        total +:= nodes
+        write("info string perft move ", move_to_uci(m), " ", nodes)
+      }
+    }
+  } else {
+    total := perft_nodes(pos, depth)
+  }
+
+  elapsed := &time - start_ms
+  if elapsed <= 0 then elapsed := 1
+  nps := (total * 1000) / elapsed
+
+  write("info string perft total ", total)
+  write("info string perft depth ", depth, " nodes ", total, " time ", elapsed, " nps ", nps)
+end
+
+procedure perft_nodes(pos, depth)
+  local moves, m, child, nodes
+
+  if depth <= 0 then return 1
+
+  nodes := 0
+  moves := generate_pseudo_moves(pos, 0)
+
+  if depth = 1 then {
+    every m := !moves do {
+      if \apply_move(pos, m) then nodes +:= 1
+    }
+    return nodes
+  }
+
+  every m := !moves do {
+    child := apply_move(pos, m)
+    if /child then next
+    nodes +:= perft_nodes(child, depth - 1)
+  }
+
+  return nodes
+end
+
+procedure first_legal_move(pos)
+  local moves, m
+
+  moves := generate_pseudo_moves(pos, 0)
+  every m := !moves do {
+    if \apply_move(pos, m) then return m
+  }
+
+  return &null
+end
+
+procedure find_move_by_uci(pos, text)
+  local target, moves, m
+
+  target := map(text, &ucase, &lcase)
+  moves := generate_pseudo_moves(pos, 0)
+
+  every m := !moves do {
+    if move_to_uci(m) == target then {
+      if \apply_move(pos, m) then return m
+    }
+  }
+
+  return &null
+end
+
+procedure generate_pseudo_moves(pos, captures_only)
+  local moves, sq, piece, p
+
+  moves := []
+
+  every sq := 0 to 127 do {
+    if is_valid_square(sq) = 0 then next
+
+    piece := pos.board[sq + 1]
+    if piece = 0 then next
+    if piece_color(piece) ~= pos.side then next
+
+    p := abs(piece)
+    if p = 1 then {
+      generate_pawn_moves(pos, sq, moves, captures_only)
+    } else if p = 2 then {
+      generate_step_moves(pos, sq, moves, KNIGHT_OFFSETS, captures_only)
+    } else if p = 3 then {
+      generate_slider_moves(pos, sq, moves, BISHOP_OFFSETS, captures_only)
+    } else if p = 4 then {
+      generate_slider_moves(pos, sq, moves, ROOK_OFFSETS, captures_only)
+    } else if p = 5 then {
+      generate_slider_moves(pos, sq, moves, BISHOP_OFFSETS, captures_only)
+      generate_slider_moves(pos, sq, moves, ROOK_OFFSETS, captures_only)
+    } else if p = 6 then {
+      generate_king_moves(pos, sq, moves, captures_only)
+    }
+  }
+
+  return moves
+end
+
+procedure generate_pawn_moves(pos, sq, moves, captures_only)
+  local side, rank, one, two, dst, target
+
+  side := pos.side
+  rank := sq / 16
+
+  if side = 1 then {
+    one := sq + 16
+    if captures_only = 0 then {
+      if is_valid_square(one) = 1 then {
+        if pos.board[one + 1] = 0 then {
+          add_pawn_move(moves, sq, one, 0, side)
+
+          if rank = 1 then {
+            two := sq + 32
+            if is_valid_square(two) = 1 then {
+              if pos.board[two + 1] = 0 then {
+                add_move(moves, sq, two, 0, 0)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    dst := sq + 15
+    if is_valid_square(dst) = 1 then {
+      target := pos.board[dst + 1]
+      if target ~= 0 then {
+        if piece_color(target) = -1 then add_pawn_move(moves, sq, dst, FLAG_CAPTURE, side)
+      } else if dst = pos.ep then {
+        add_move(moves, sq, dst, 0, FLAG_CAPTURE + FLAG_EP)
+      }
+    }
+
+    dst := sq + 17
+    if is_valid_square(dst) = 1 then {
+      target := pos.board[dst + 1]
+      if target ~= 0 then {
+        if piece_color(target) = -1 then add_pawn_move(moves, sq, dst, FLAG_CAPTURE, side)
+      } else if dst = pos.ep then {
+        add_move(moves, sq, dst, 0, FLAG_CAPTURE + FLAG_EP)
+      }
+    }
+
+  } else {
+    one := sq - 16
+    if captures_only = 0 then {
+      if is_valid_square(one) = 1 then {
+        if pos.board[one + 1] = 0 then {
+          add_pawn_move(moves, sq, one, 0, side)
+
+          if rank = 6 then {
+            two := sq - 32
+            if is_valid_square(two) = 1 then {
+              if pos.board[two + 1] = 0 then {
+                add_move(moves, sq, two, 0, 0)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    dst := sq - 15
+    if is_valid_square(dst) = 1 then {
+      target := pos.board[dst + 1]
+      if target ~= 0 then {
+        if piece_color(target) = 1 then add_pawn_move(moves, sq, dst, FLAG_CAPTURE, side)
+      } else if dst = pos.ep then {
+        add_move(moves, sq, dst, 0, FLAG_CAPTURE + FLAG_EP)
+      }
+    }
+
+    dst := sq - 17
+    if is_valid_square(dst) = 1 then {
+      target := pos.board[dst + 1]
+      if target ~= 0 then {
+        if piece_color(target) = 1 then add_pawn_move(moves, sq, dst, FLAG_CAPTURE, side)
+      } else if dst = pos.ep then {
+        add_move(moves, sq, dst, 0, FLAG_CAPTURE + FLAG_EP)
+      }
+    }
+  }
+end
+
+procedure add_pawn_move(moves, from, dst, flags, side)
+  local rank
+
+  rank := dst / 16
+
+  if side = 1 then {
+    if rank = 7 then {
+      add_move(moves, from, dst, WQ, flags + FLAG_PROMO)
+      add_move(moves, from, dst, WR, flags + FLAG_PROMO)
+      add_move(moves, from, dst, WB, flags + FLAG_PROMO)
+      add_move(moves, from, dst, WN, flags + FLAG_PROMO)
+      return
+    }
+  } else {
+    if rank = 0 then {
+      add_move(moves, from, dst, BQ, flags + FLAG_PROMO)
+      add_move(moves, from, dst, BR, flags + FLAG_PROMO)
+      add_move(moves, from, dst, BB, flags + FLAG_PROMO)
+      add_move(moves, from, dst, BN, flags + FLAG_PROMO)
+      return
+    }
+  }
+
+  add_move(moves, from, dst, 0, flags)
+end
+
+procedure generate_step_moves(pos, sq, moves, offsets, captures_only)
+  local side, off, dst, target
+
+  side := pos.side
+
+  every off := !offsets do {
+    dst := sq + off
+    if is_valid_square(dst) = 0 then next
+
+    target := pos.board[dst + 1]
+    if target = 0 then {
+      if captures_only = 0 then add_move(moves, sq, dst, 0, 0)
+      next
+    }
+
+    if piece_color(target) = -side then {
+      add_move(moves, sq, dst, 0, FLAG_CAPTURE)
+    }
+  }
+end
+
+procedure generate_slider_moves(pos, sq, moves, offsets, captures_only)
+  local side, off, dst, target
+
+  side := pos.side
+
+  every off := !offsets do {
+    dst := sq + off
+    while is_valid_square(dst) = 1 do {
+      target := pos.board[dst + 1]
+      if target = 0 then {
+        if captures_only = 0 then add_move(moves, sq, dst, 0, 0)
+      } else {
+        if piece_color(target) = -side then add_move(moves, sq, dst, 0, FLAG_CAPTURE)
+        break
+      }
+      dst +:= off
+    }
+  }
+end
+
+procedure generate_king_moves(pos, sq, moves, captures_only)
+  local side
+
+  side := pos.side
+  generate_step_moves(pos, sq, moves, KING_OFFSETS, captures_only)
+
+  if captures_only ~= 0 then return
+
+  if side = 1 then {
+    if sq ~= 4 then return
+
+    if iand(pos.castling, 1) > 0 then {
+      if pos.board[6] = 0 then {
+        if pos.board[7] = 0 then {
+          if pos.board[8] = WR then {
+            if is_square_attacked(pos, 4, -1) = 0 then {
+              if is_square_attacked(pos, 5, -1) = 0 then {
+                if is_square_attacked(pos, 6, -1) = 0 then {
+                  add_move(moves, sq, 6, 0, FLAG_CASTLE)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if iand(pos.castling, 2) > 0 then {
+      if pos.board[4] = 0 then {
+        if pos.board[3] = 0 then {
+          if pos.board[2] = 0 then {
+            if pos.board[1] = WR then {
+              if is_square_attacked(pos, 4, -1) = 0 then {
+                if is_square_attacked(pos, 3, -1) = 0 then {
+                  if is_square_attacked(pos, 2, -1) = 0 then {
+                    add_move(moves, sq, 2, 0, FLAG_CASTLE)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+  } else {
+    if sq ~= 116 then return
+
+    if iand(pos.castling, 4) > 0 then {
+      if pos.board[118] = 0 then {
+        if pos.board[119] = 0 then {
+          if pos.board[120] = BR then {
+            if is_square_attacked(pos, 116, 1) = 0 then {
+              if is_square_attacked(pos, 117, 1) = 0 then {
+                if is_square_attacked(pos, 118, 1) = 0 then {
+                  add_move(moves, sq, 118, 0, FLAG_CASTLE)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if iand(pos.castling, 8) > 0 then {
+      if pos.board[116] = 0 then {
+        if pos.board[115] = 0 then {
+          if pos.board[114] = 0 then {
+            if pos.board[113] = BR then {
+              if is_square_attacked(pos, 116, 1) = 0 then {
+                if is_square_attacked(pos, 115, 1) = 0 then {
+                  if is_square_attacked(pos, 114, 1) = 0 then {
+                    add_move(moves, sq, 114, 0, FLAG_CASTLE)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+end
+
+procedure add_move(moves, from, dst, promo, flags)
+  put(moves, Move(from, dst, promo, flags))
+end
+
+procedure order_moves(pos, moves, ply, tt_move)
+  local n, i, j, best, best_score, s, tmp
+
+  n := *moves
+  if n <= 1 then return
+
+  every i := 1 to n - 1 do {
+    best := i
+    best_score := move_score(pos, moves[i], ply, tt_move)
+
+    every j := i + 1 to n do {
+      s := move_score(pos, moves[j], ply, tt_move)
+      if s > best_score then {
+        best := j
+        best_score := s
+      }
+    }
+
+    if best ~= i then {
+      tmp := moves[i]
+      moves[i] := moves[best]
+      moves[best] := tmp
+    }
+  }
+end
+
+procedure move_score(pos, m, ply, tt_move)
+  local score, piece, target, attacker, captured, to_file, to_rank
+  local u, idx
+
+  score := 0
+  piece := pos.board[m.from + 1]
+  target := pos.board[m.dst + 1]
+  u := &null
+
+  if \tt_move then {
+    u := move_to_uci(m)
+    if u == tt_move then score +:= 2000000
+  }
+
+  if iand(m.flags, FLAG_CAPTURE) > 0 then {
+    attacker := piece_value(piece)
+    if iand(m.flags, FLAG_EP) > 0 then {
+      captured := 100
+    } else {
+      captured := piece_value(target)
+    }
+    score +:= 10000 + (captured * 16) - attacker
+  } else {
+    if /u then u := move_to_uci(m)
+
+    if ply + 1 <= *g_killer1 then {
+      if u == g_killer1[ply + 1] then {
+        score +:= 900000
+      } else if u == g_killer2[ply + 1] then {
+        score +:= 800000
+      }
+    }
+
+    idx := m.from * 128 + m.dst + 1
+    if idx >= 1 & idx <= *g_history then score +:= g_history[idx] / 8
+  }
+
+  if m.promo ~= 0 then score +:= 9000 + piece_value(m.promo)
+  if iand(m.flags, FLAG_CASTLE) > 0 then score +:= 200
+
+  to_file := m.dst % 16
+  to_rank := m.dst / 16
+  score +:= 6 - abs(to_file - 3) - abs(to_rank - 3)
+
+  return score
+end
+
+procedure apply_move(pos, m)
+  local new
+  local from, dst, side, piece, target, moved_piece
+  local rook_from, rook_to, captured_sq, king_sq
+
+  new := clone_position(pos)
+
+  from := m.from
+  dst := m.dst
+
+  piece := new.board[from + 1]
+  if piece = 0 then return &null
+
+  side := new.side
+  target := new.board[dst + 1]
+
+  new.ep := -1
+
+  if abs(piece) = 1 then {
+    new.halfmove := 0
+  } else if target ~= 0 then {
+    new.halfmove := 0
+  } else {
+    new.halfmove +:= 1
+  }
+
+  new.board[from + 1] := 0
+
+  if iand(m.flags, FLAG_EP) > 0 then {
+    captured_sq := dst - (16 * side)
+    if is_valid_square(captured_sq) = 1 then new.board[captured_sq + 1] := 0
+  }
+
+  if iand(m.flags, FLAG_CASTLE) > 0 then {
+    if dst > from then {
+      rook_from := from + 3
+      rook_to := from + 1
+    } else {
+      rook_from := from - 4
+      rook_to := from - 1
+    }
+    new.board[rook_to + 1] := new.board[rook_from + 1]
+    new.board[rook_from + 1] := 0
+  }
+
+  moved_piece := piece
+  if m.promo ~= 0 then moved_piece := m.promo
+
+  new.board[dst + 1] := moved_piece
+
+  if piece = WK then new.wk := dst
+  if piece = BK then new.bk := dst
+
+  if piece = WK then {
+    new.castling := clear_castle_bit(new.castling, 1)
+    new.castling := clear_castle_bit(new.castling, 2)
+  }
+
+  if piece = BK then {
+    new.castling := clear_castle_bit(new.castling, 4)
+    new.castling := clear_castle_bit(new.castling, 8)
+  }
+
+  if from = 0 then new.castling := clear_castle_bit(new.castling, 2)
+  if dst = 0 then new.castling := clear_castle_bit(new.castling, 2)
+
+  if from = 7 then new.castling := clear_castle_bit(new.castling, 1)
+  if dst = 7 then new.castling := clear_castle_bit(new.castling, 1)
+
+  if from = 112 then new.castling := clear_castle_bit(new.castling, 8)
+  if dst = 112 then new.castling := clear_castle_bit(new.castling, 8)
+
+  if from = 119 then new.castling := clear_castle_bit(new.castling, 4)
+  if dst = 119 then new.castling := clear_castle_bit(new.castling, 4)
+
+  if abs(piece) = 1 then {
+    if abs(dst - from) = 32 then new.ep := (dst + from) / 2
+  }
+
+  new.side := -side
+  if side = -1 then new.fullmove +:= 1
+
+  if side = 1 then {
+    king_sq := new.wk
+  } else {
+    king_sq := new.bk
+  }
+
+  if is_square_attacked(new, king_sq, new.side) = 1 then return &null
+
+  return new
+end
+
+procedure clone_position(pos)
+  return Position(copy(pos.board), pos.side, pos.castling, pos.ep, pos.halfmove, pos.fullmove, pos.wk, pos.bk)
+end
+
+procedure clear_castle_bit(castling, bit)
+  if iand(castling, bit) = 0 then return castling
+  return castling - bit
+end
+
+procedure in_check(pos, side)
+  if side = 1 then return is_square_attacked(pos, pos.wk, -1)
+  return is_square_attacked(pos, pos.bk, 1)
+end
+
+procedure is_square_attacked(pos, sq, by_side)
+  local board
+  local from, dst, off, piece
+
+  board := pos.board
+
+  if by_side = 1 then {
+    from := sq - 15
+    if is_valid_square(from) = 1 then {
+      if board[from + 1] = WP then return 1
+    }
+
+    from := sq - 17
+    if is_valid_square(from) = 1 then {
+      if board[from + 1] = WP then return 1
+    }
+  } else {
+    from := sq + 15
+    if is_valid_square(from) = 1 then {
+      if board[from + 1] = BP then return 1
+    }
+
+    from := sq + 17
+    if is_valid_square(from) = 1 then {
+      if board[from + 1] = BP then return 1
+    }
+  }
+
+  every off := !KNIGHT_OFFSETS do {
+    from := sq + off
+    if is_valid_square(from) = 0 then next
+
+    piece := board[from + 1]
+    if by_side = 1 then {
+      if piece = WN then return 1
+    } else {
+      if piece = BN then return 1
+    }
+  }
+
+  every off := !BISHOP_OFFSETS do {
+    dst := sq + off
+    while is_valid_square(dst) = 1 do {
+      piece := board[dst + 1]
+      if piece ~= 0 then {
+        if by_side = 1 then {
+          if piece = WB then return 1
+          if piece = WQ then return 1
+        } else {
+          if piece = BB then return 1
+          if piece = BQ then return 1
+        }
+        break
+      }
+      dst +:= off
+    }
+  }
+
+  every off := !ROOK_OFFSETS do {
+    dst := sq + off
+    while is_valid_square(dst) = 1 do {
+      piece := board[dst + 1]
+      if piece ~= 0 then {
+        if by_side = 1 then {
+          if piece = WR then return 1
+          if piece = WQ then return 1
+        } else {
+          if piece = BR then return 1
+          if piece = BQ then return 1
+        }
+        break
+      }
+      dst +:= off
+    }
+  }
+
+  every off := !KING_OFFSETS do {
+    from := sq + off
+    if is_valid_square(from) = 0 then next
+
+    piece := board[from + 1]
+    if by_side = 1 then {
+      if piece = WK then return 1
+    } else {
+      if piece = BK then return 1
+    }
+  }
+
+  return 0
+end
+
+procedure evaluate(pos)
+  local sq, piece, score, wb, bb
+
+  score := 0
+  wb := 0
+  bb := 0
+
+  every sq := 0 to 127 do {
+    if is_valid_square(sq) = 0 then next
+
+    piece := pos.board[sq + 1]
+    if piece = 0 then next
+
+    if piece > 0 then {
+      score +:= piece_value(piece)
+      score +:= positional_bonus(piece, sq)
+      if piece = WB then wb +:= 1
+    } else {
+      score -:= piece_value(piece)
+      score -:= positional_bonus(-piece, mirror_square(sq))
+      if piece = BB then bb +:= 1
+    }
+  }
+
+  if wb >= 2 then score +:= 35
+  if bb >= 2 then score -:= 35
+  score +:= evaluate_pawn_structure(pos)
+
+  if pos.side = 1 then return score
+  return -score
+end
+
+procedure piece_value(piece)
+  local p
+
+  p := abs(piece)
+  if p = 1 then return 100
+  if p = 2 then return 320
+  if p = 3 then return 330
+  if p = 4 then return 500
+  if p = 5 then return 900
+  return 0
+end
+
+procedure evaluate_pawn_structure(pos)
+  local score
+  local wfiles, bfiles
+  local sq, piece, file, i, left, right
+  local count
+
+  score := 0
+  wfiles := list(8, 0)
+  bfiles := list(8, 0)
+
+  every sq := 0 to 127 do {
+    if is_valid_square(sq) = 0 then next
+    piece := pos.board[sq + 1]
+    if piece = 0 then next
+
+    file := sq % 16
+    if piece = WP then {
+      wfiles[file + 1] +:= 1
+    } else if piece = BP then {
+      bfiles[file + 1] +:= 1
+    }
+  }
+
+  every i := 1 to 8 do {
+    count := wfiles[i]
+    if count > 1 then score -:= 12 * (count - 1)
+
+    count := bfiles[i]
+    if count > 1 then score +:= 12 * (count - 1)
+  }
+
+  every i := 1 to 8 do {
+    left := 0
+    right := 0
+    if i > 1 then left := wfiles[i - 1]
+    if i < 8 then right := wfiles[i + 1]
+    if wfiles[i] > 0 & left = 0 & right = 0 then score -:= 10 * wfiles[i]
+
+    left := 0
+    right := 0
+    if i > 1 then left := bfiles[i - 1]
+    if i < 8 then right := bfiles[i + 1]
+    if bfiles[i] > 0 & left = 0 & right = 0 then score +:= 10 * bfiles[i]
+  }
+
+  every sq := 0 to 127 do {
+    if is_valid_square(sq) = 0 then next
+    piece := pos.board[sq + 1]
+    if piece = WP then {
+      if pawn_is_passed(pos, sq, 1) = 1 then {
+        score +:= 20 + (sq / 16) * 12
+      }
+    } else if piece = BP then {
+      if pawn_is_passed(pos, sq, -1) = 1 then {
+        score -:= 20 + (7 - (sq / 16)) * 12
+      }
+    }
+  }
+
+  return score
+end
+
+procedure pawn_is_passed(pos, sq, side)
+  local file, rank, f, r, piece, ff, fr
+
+  file := sq % 16
+  rank := sq / 16
+
+  every ff := file - 1 to file + 1 do {
+    if ff < 0 then next
+    if ff > 7 then next
+
+    if side = 1 then {
+      every fr := rank + 1 to 7 do {
+        r := fr * 16 + ff
+        piece := pos.board[r + 1]
+        if piece = BP then return 0
+      }
+    } else {
+      every fr := rank - 1 to 0 by -1 do {
+        r := fr * 16 + ff
+        piece := pos.board[r + 1]
+        if piece = WP then return 0
+      }
+    }
+  }
+
+  return 1
+end
+
+procedure positional_bonus(piece, sq)
+  local file, rank, center, bonus
+
+  file := sq % 16
+  rank := sq / 16
+  center := 6 - abs(file - 3) - abs(rank - 3)
+
+  if piece = 1 then {
+    bonus := rank * 9 + center * 2
+    return bonus
+  }
+
+  if piece = 2 then return center * 7
+  if piece = 3 then return center * 5
+
+  if piece = 4 then {
+    bonus := rank * 2 + center * 2
+    return bonus
+  }
+
+  if piece = 5 then return center * 3
+
+  bonus := -center * 4
+  if rank = 0 then {
+    if file = 6 then bonus +:= 30
+    if file = 2 then bonus +:= 25
+  }
+  return bonus
+end
+
+procedure mirror_square(sq)
+  local file, rank
+
+  file := sq % 16
+  rank := sq / 16
+  rank := 7 - rank
+  return rank * 16 + file
+end
+
+procedure start_position()
+  return position_from_fen(START_FEN)
+end
+
+procedure position_from_fen(fen)
+  local p
+
+  p := position_from_fen_inner(fen)
+  if \p then return p
+
+  p := position_from_fen_inner(START_FEN)
+  if \p then return p
+
+  return Position(list(128, 0), 1, 0, -1, 0, 1, 4, 116)
+end
+
+procedure position_from_fen_inner(fen)
+  local parts
+  local board_part, side_part, castling_part, ep_part
+  local halfmove_part, fullmove_part
+  local board, rank, file, i, c, d, piece, sq
+  local side, castling, ep, halfmove, fullmove, wk, bk
+
+  parts := split_words(fen)
+  if *parts < 4 then return &null
+
+  board_part := parts[1]
+  side_part := parts[2]
+  castling_part := parts[3]
+  ep_part := parts[4]
+
+  if *parts >= 5 then {
+    halfmove_part := parts[5]
+  } else {
+    halfmove_part := "0"
+  }
+
+  if *parts >= 6 then {
+    fullmove_part := parts[6]
+  } else {
+    fullmove_part := "1"
+  }
+
+  board := list(128, 0)
+  wk := -1
+  bk := -1
+
+  rank := 7
+  file := 0
+
+  every i := 1 to *board_part do {
+    c := board_part[i]
+
+    if c == "/" then {
+      rank -:= 1
+      file := 0
+      next
+    }
+
+    if d := integer(c) then {
+      file +:= d
+      next
+    }
+
+    piece := fen_piece_to_code(c)
+    if piece = 0 then return &null
+
+    if rank < 0 then return &null
+    if file > 7 then return &null
+
+    sq := rank * 16 + file
+    board[sq + 1] := piece
+
+    if piece = WK then wk := sq
+    if piece = BK then bk := sq
+
+    file +:= 1
+  }
+
+  if wk < 0 then wk := 4
+  if bk < 0 then bk := 116
+
+  side := 1
+  if side_part == "b" then side := -1
+
+  castling := 0
+  if castling_part ~== "-" then {
+    if find("K", castling_part) then castling +:= 1
+    if find("Q", castling_part) then castling +:= 2
+    if find("k", castling_part) then castling +:= 4
+    if find("q", castling_part) then castling +:= 8
+  }
+
+  ep := -1
+  if ep_part ~== "-" then ep := square_from_alg(ep_part)
+  if ep < 0 then ep := -1
+
+  halfmove := safe_int(halfmove_part, 0)
+  fullmove := safe_int(fullmove_part, 1)
+
+  return Position(board, side, castling, ep, halfmove, fullmove, wk, bk)
+end
+
+procedure fen_piece_to_code(c)
+  if c == "P" then return WP
+  if c == "N" then return WN
+  if c == "B" then return WB
+  if c == "R" then return WR
+  if c == "Q" then return WQ
+  if c == "K" then return WK
+
+  if c == "p" then return BP
+  if c == "n" then return BN
+  if c == "b" then return BB
+  if c == "r" then return BR
+  if c == "q" then return BQ
+  if c == "k" then return BK
+
+  return 0
+end
+
+procedure move_to_uci(m)
+  local s
+
+  s := alg_from_square(m.from) || alg_from_square(m.dst)
+  if m.promo ~= 0 then s := s || promotion_char(m.promo)
+
+  return s
+end
+
+procedure promotion_char(piece)
+  local p
+
+  p := abs(piece)
+  if p = 2 then return "n"
+  if p = 3 then return "b"
+  if p = 4 then return "r"
+  return "q"
+end
+
+procedure square_from_alg(alg)
+  local file_ch, rank_ch, file_idx, rank
+
+  if *alg < 2 then return -1
+
+  file_ch := map(alg[1], &ucase, &lcase)
+  rank_ch := alg[2]
+
+  file_idx := find(file_ch, FILES)
+  if /file_idx then return -1
+  file_idx -:= 1
+
+  if /integer(rank_ch) then return -1
+  rank := integer(rank_ch) - 1
+
+  if rank < 0 then return -1
+  if rank > 7 then return -1
+
+  return rank * 16 + file_idx
+end
+
+procedure alg_from_square(sq)
+  local file, rank
+
+  file := sq % 16
+  rank := sq / 16
+
+  if file < 0 then file := 0
+  if file > 7 then file := 7
+  if rank < 0 then rank := 0
+  if rank > 7 then rank := 7
+
+  return FILES[file + 1] || RANKS[rank + 1]
+end
+
+procedure safe_int(s, fallback)
+  if n := integer(s) then return n
+  return fallback
+end
+
+procedure split_words(s)
+  local out, i, j, n
+
+  out := []
+  n := *s
+  i := 1
+
+  while i <= n do {
+    while i <= n & s[i] == " " do i +:= 1
+    if i > n then break
+
+    j := i
+    while j <= n & s[j] ~== " " do j +:= 1
+
+    put(out, s[i:j])
+    i := j
+  }
+
+  return out
+end
+
+procedure starts_with(s, prefix)
+  local n
+
+  n := *prefix
+  if *s < n then return 0
+  if s[1:n + 1] == prefix then return 1
+  return 0
+end
+
+procedure clamp(x, lo, hi)
+  if x < lo then return lo
+  if x > hi then return hi
+  return x
+end
+
+procedure is_valid_square(sq)
+  if sq < 0 then return 0
+  if sq >= 128 then return 0
+  if sq % 16 >= 8 then return 0
+  return 1
+end
+
+procedure piece_color(piece)
+  if piece > 0 then return 1
+  if piece < 0 then return -1
+  return 0
+end

@@ -1,0 +1,9 @@
+build/
+results/
+__pycache__/
+*.pyc
+
+# --- agentic-chessengine ignore (auto-added) ---
+*.u1
+*.u2
+uni
